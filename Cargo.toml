@@ -1,0 +1,42 @@
+[package]
+name = "android-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "A very light Windows launcher for playing Android games"
+repository = "https://github.com/rojanshakya07/nothing-nothing"
+publish = false
+
+[dependencies]
+anyhow = "1"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# The interface is Windows-only. The engine code also builds on Linux, where CI
+# can boot Android with hardware acceleration.
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.3", default-features = false }
+gpui_platform = { version = "0.3", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

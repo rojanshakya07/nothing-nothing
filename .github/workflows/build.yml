@@ -1,0 +1,99 @@
+name: Build and release
+
+# Every push is built and tested. Pushing a version tag such as v0.1.0 also
+# publishes a release, once everything else has passed.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Lint and unit tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/scripts/run.sh "Tests" cargo test --locked
+      - run: .github/scripts/run.sh "Clippy" cargo clippy --locked --all-targets -- -D warnings
+
+  build:
+    name: Build the Windows app
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/scripts/run.sh "Release build" cargo build --release --locked
+      - name: Open the app
+        run: .github/scripts/run.sh "Open the app" powershell -File .github/scripts/open-app.ps1
+      - run: mkdir dist && cp target/release/android-launcher.exe dist/AndroidLauncher.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AndroidLauncher
+          path: dist/AndroidLauncher.exe
+          if-no-files-found: error
+
+  android:
+    name: Boot Android, change RAM and storage
+    # The Linux machines have the hardware acceleration that Android needs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install, boot, enlarge and boot again
+        env:
+          LAUNCHER_TEST_ROOT: ${{ runner.temp }}/launcher
+        run: .github/scripts/run.sh "Android" cargo test --locked --test android -- --ignored --nocapture
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [check, build, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: AndroidLauncher
+      - name: Check that the tag matches the app's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but Cargo.toml says $version"
+            exit 1
+          fi
+      - run: sha256sum AndroidLauncher.exe > AndroidLauncher.exe.sha256
+      - run: gh release create "$TAG" AndroidLauncher.exe AndroidLauncher.exe.sha256 --title "Android Launcher $TAG" --generate-notes --verify-tag
