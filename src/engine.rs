@@ -3,7 +3,7 @@
 use crate::avd;
 use crate::sdk::{Part, program};
 use crate::settings::Settings;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -20,7 +20,7 @@ const QUICK: Duration = Duration::from_secs(15);
 const PLAY_STORE: &str = "com.android.vending";
 
 /// Hides the console window that Windows would otherwise open.
-pub(crate) fn quiet(command: &mut Command) -> &mut Command {
+fn quiet(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -32,7 +32,7 @@ pub(crate) fn quiet(command: &mut Command) -> &mut Command {
 
 /// Runs a command to completion and returns what it printed. A command that
 /// fails or takes too long is an error.
-pub(crate) fn run(command: &mut Command, limit: Duration) -> Result<String> {
+fn run(command: &mut Command, limit: Duration) -> Result<String> {
     let mut child = quiet(command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -148,6 +148,53 @@ pub fn booted(root: &Path) -> bool {
     adb(root, &["shell", "getprop", "sys.boot_completed"]).is_ok_and(|out| out.trim() == "1")
 }
 
+/// A file inside Android that holds back the storage it isn't allowed to use.
+/// It only reserves space, so it takes up nothing on the PC's drive.
+const RESERVE: &str = "/data/local/tmp/.launcher-reserve";
+/// Room Android needs to keep working when its storage shrinks.
+const BREATHING_ROOM_MB: u64 = 1024;
+
+/// Sets how much storage Android may use. Works while Android is running and
+/// leaves games alone, whether the storage grows or shrinks.
+pub fn set_storage(root: &Path, gb: u32) -> Result<()> {
+    let capacity = avd::capacity_gb(root).context("Android has no storage yet")?;
+    let wanted = u64::from(capacity.saturating_sub(gb)) * 1024;
+    let state = adb(
+        root,
+        &["shell", &format!("stat -c %s {RESERVE} 2>/dev/null || echo 0; df -k /data")],
+    )?;
+    let (reserved, free) = parse_storage(&state).context("Couldn't read Android's storage")?;
+    if wanted == reserved {
+        return Ok(());
+    }
+    if wanted < reserved {
+        adb(root, &["shell", &format!("truncate -s {wanted}M {RESERVE}")])?;
+        return Ok(());
+    }
+    ensure!(
+        wanted - reserved + BREATHING_ROOM_MB <= free,
+        "Android already uses too much to shrink its storage to {gb} GB. Remove some games first."
+    );
+    let (bytes, old) = (wanted << 20, reserved << 20);
+    adb(
+        root,
+        &[
+            "shell",
+            &format!("fallocate -l {bytes} {RESERVE} || {{ truncate -s {old} {RESERVE}; false; }}"),
+        ],
+    )
+    .context("Couldn't change Android's storage")?;
+    Ok(())
+}
+
+/// Reads the reserve's size and the free space, both in MB.
+fn parse_storage(state: &str) -> Option<(u64, u64)> {
+    let mut lines = state.lines().filter(|line| !line.trim().is_empty());
+    let reserved: u64 = lines.next()?.trim().parse().ok()?;
+    let free: u64 = lines.last()?.split_whitespace().nth(3)?.parse().ok()?;
+    Some((reserved >> 20, free >> 10))
+}
+
 /// Asks Android to shut down. With quick start on, the emulator saves its
 /// state first, so it can take a while until `running` turns false.
 pub fn stop(root: &Path) -> Result<()> {
@@ -246,6 +293,13 @@ mod tests {
         assert_eq!(game_name("app"), "App");
         let list = "package:com.b.zebra\r\npackage:com.a.apple\r\n\r\n";
         assert_eq!(parse_packages(list), ["com.a.apple", "com.b.zebra"]);
+    }
+
+    #[test]
+    fn reads_storage_state() {
+        let state = "8589934592\nFilesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-5 8125880 524288 7601592 7% /data\n";
+        assert_eq!(parse_storage(state), Some((8192, 7423)));
+        assert_eq!(parse_storage("error: device offline"), None);
     }
 
     #[test]

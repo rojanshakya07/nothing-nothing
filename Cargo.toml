@@ -1,5 +1,5 @@
 [package]
-name = "android-launcher"
+name = "rojan-launcher"
 version = "0.1.0"
 edition = "2024"
 description = "A very light Windows launcher for playing Android games"

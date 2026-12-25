@@ -1,10 +1,10 @@
 //! Installs the real Android engine and checks that RAM and storage settings
-//! take effect and that enlarging the storage keeps its contents.
+//! take effect and that changing the storage keeps its contents.
 //!
 //! Needs about 12 GB of disk and hardware acceleration, so it only runs when
 //! asked for: `cargo test --test android -- --ignored --nocapture`
 
-use android_launcher::{avd, engine, sdk, settings::Settings};
+use rojan_launcher::{avd, engine, sdk, settings::Settings};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -46,10 +46,25 @@ fn with_android(settings: &Settings, check: impl FnOnce(&Path)) {
     wait_for("shutdown", 3, || child.try_wait().unwrap().is_some() && !engine::running());
 }
 
-fn data_size_mb(root: &Path) -> u32 {
+fn free_mb(root: &Path) -> u32 {
     let table = shell(root, "df -k /data");
     let row = table.lines().last().unwrap();
-    row.split_whitespace().nth(1).unwrap().parse::<u32>().unwrap() / 1024
+    row.split_whitespace().nth(3).unwrap().parse::<u32>().unwrap() / 1024
+}
+
+fn report_disk_use(root: &Path) {
+    for file in ["userdata-qemu.img", "userdata-qemu.img.qcow2"] {
+        let path = avd::folder(root).join(file);
+        let size = path.metadata().map_or(0, |m| m.len()) >> 20;
+        #[cfg(windows)]
+        let real = rojan_launcher::host::allocated_bytes(&path) >> 20;
+        #[cfg(unix)]
+        let real = {
+            use std::os::unix::fs::MetadataExt;
+            path.metadata().map_or(0, |m| m.blocks() * 512) >> 20
+        };
+        println!("{file}: {size} MB, {real} MB on disk");
+    }
 }
 
 fn memory_mb(root: &Path) -> u32 {
@@ -58,45 +73,67 @@ fn memory_mb(root: &Path) -> u32 {
     total.split_whitespace().nth(1).unwrap().parse::<u32>().unwrap() / 1024
 }
 
-#[test]
-#[ignore = "downloads about 2 GB and boots Android"]
-fn ram_and_storage_changes_apply_and_keep_data() {
+fn install() -> PathBuf {
     let root = PathBuf::from(std::env::var_os("LAUNCHER_TEST_ROOT").expect("LAUNCHER_TEST_ROOT"));
+    let started = Instant::now();
     let catalog = sdk::Catalog::fetch().unwrap();
     assert!(catalog.licenses.iter().all(|license| license.text.len() > 1000));
     sdk::install(&root, &catalog.missing(&root), &sdk::Progress::default()).unwrap();
     assert!(sdk::installed(&root));
     assert!(catalog.missing(&root).is_empty());
+    println!("install: {:.0?}", started.elapsed());
+    root
+}
 
+#[test]
+#[ignore = "downloads about 2 GB and boots Android"]
+fn ram_and_storage_changes_apply_and_keep_data() {
+    let root = install();
     let mut settings = Settings {
         root: root.clone(),
         ram_mb: 2560,
         storage_gb: 8,
+        capacity_gb: 24,
         cores: 2,
         ..Default::default()
     };
     with_android(&settings, |root| {
         println!("abis: {}", shell(root, "getprop ro.product.cpu.abilist").trim());
-        println!("mount: {}", shell(root, "mount | grep ' /data '").trim());
-        let (memory, data) = (memory_mb(root), data_size_mb(root));
-        println!("memory {memory} MB, data {data} MB");
+        let memory = memory_mb(root);
+        println!("memory {memory} MB, free storage {} MB", free_mb(root));
         assert!((2200..=2560).contains(&memory), "RAM setting ignored: {memory}");
-        assert!((6500..=8192).contains(&data), "storage setting ignored: {data}");
+
+        engine::set_storage(root, 8).unwrap();
+        let small = free_mb(root);
+        println!("free storage at 8 GB: {small} MB");
+        assert!((4000..=8192).contains(&small), "storage setting ignored: {small}");
+
         shell(root, "echo keep-me > /sdcard/save.txt");
         shell(root, "dd if=/dev/urandom of=/sdcard/game.bin bs=1048576 count=300 2>/dev/null");
         std::fs::write(root.join("sum"), shell(root, "md5sum /sdcard/game.bin")).unwrap();
+
+        // Grow and shrink while Android runs, but never into what games use.
+        engine::set_storage(root, 16).unwrap();
+        let large = free_mb(root);
+        println!("free storage at 16 GB: {large} MB");
+        assert!((7800..=8400).contains(&(large + 300 - small)), "didn't grow: {large}");
+        engine::set_storage(root, 12).unwrap();
+        println!("free storage at 12 GB: {} MB", free_mb(root));
+        assert!(free_mb(root) < large - 3800, "didn't shrink");
+        let refused = engine::set_storage(root, 0).unwrap_err().to_string();
+        assert!(refused.contains("Remove some games"), "{refused}");
+
         engine::open_play_store(root).unwrap();
         println!("games: {:?}", engine::games(root).unwrap());
     });
-    assert_eq!(avd::storage_gb(&root), Some(8));
+    report_disk_use(&root);
+    assert_eq!(avd::capacity_gb(&root), Some(24));
 
     settings.ram_mb = 3584;
-    settings.storage_gb = 16;
     with_android(&settings, |root| {
-        let (memory, data) = (memory_mb(root), data_size_mb(root));
-        println!("memory {memory} MB, data {data} MB");
+        let memory = memory_mb(root);
+        println!("memory {memory} MB, free storage {} MB", free_mb(root));
         assert!((3200..=3584).contains(&memory), "RAM change ignored: {memory}");
-        assert!((14000..=16384).contains(&data), "storage change ignored: {data}");
         assert_eq!(shell(root, "cat /sdcard/save.txt").trim(), "keep-me");
         let sum = std::fs::read_to_string(root.join("sum")).unwrap();
         assert_eq!(shell(root, "md5sum /sdcard/game.bin"), sum, "data was damaged");
@@ -106,5 +143,42 @@ fn ram_and_storage_changes_apply_and_keep_data() {
     with_android(&settings, |root| {
         assert_eq!(shell(root, "cat /sdcard/save.txt").trim(), "keep-me");
     });
+    engine::stop_adb_server(&root);
+}
+
+/// For machines that can't boot Android: the emulator runs just long enough to
+/// create a large device, which must not fill the drive up front.
+#[test]
+#[ignore = "downloads about 2 GB"]
+fn a_new_device_takes_little_disk_space() {
+    let root = install();
+    let settings = Settings {
+        root: root.clone(),
+        ram_mb: 2048,
+        capacity_gb: 32,
+        cores: 2,
+        ..Default::default()
+    };
+    let args = [HEADLESS, &["-accel", "off"]].concat();
+    let mut child = engine::start(&settings, &args).unwrap();
+    let overlay = avd::folder(&root).join("userdata-qemu.img.qcow2");
+    wait_for("device created", 10, || {
+        if let Some(status) = child.try_wait().unwrap() {
+            println!("{}", std::fs::read_to_string(engine::log_file(&root)).unwrap());
+            panic!("emulator exited: {status}");
+        }
+        overlay.exists() && engine::running()
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    report_disk_use(&root);
+    println!("stop: {:?}", engine::stop(&root));
+    wait_for("shutdown", 3, || child.try_wait().unwrap().is_some() && !engine::running());
+    assert_eq!(avd::capacity_gb(&root), Some(32));
+    #[cfg(windows)]
+    {
+        let base = avd::folder(&root).join("userdata-qemu.img");
+        let real = rojan_launcher::host::allocated_bytes(&base) >> 20;
+        assert!(real < 3000, "a new device takes {real} MB");
+    }
     engine::stop_adb_server(&root);
 }

@@ -1,14 +1,10 @@
 //! The virtual Android device: its settings file and its storage.
 
-use crate::engine;
-use crate::sdk::{self, Part};
+use crate::sdk;
 use crate::settings::Settings;
-use anyhow::{Context, Result, bail, ensure};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use anyhow::{Context, Result};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
 
 pub const NAME: &str = "Games";
 pub const MIN_RAM_MB: u32 = 2048;
@@ -16,7 +12,11 @@ pub const MIN_RAM_MB: u32 = 2048;
 pub const MAX_RAM_MB: u32 = 8192;
 pub const MIN_STORAGE_GB: u32 = 8;
 
+/// The largest device to create. Bigger ones waste space on bookkeeping.
+pub const MAX_STORAGE_GB: u32 = 128;
+
 const GB: u64 = 1 << 30;
+const CAPACITY_KEY: &str = "disk.dataPartition.size";
 
 pub fn home(root: &Path) -> PathBuf {
     root.join("avd")
@@ -26,37 +26,43 @@ pub fn folder(root: &Path) -> PathBuf {
     home(root).join(format!("{NAME}.avd"))
 }
 
-/// Android's storage. The emulator never writes to this file after creating
-/// it: everything Android saves goes to the overlay next to it.
-fn storage_file(root: &Path) -> PathBuf {
-    folder(root).join("userdata-qemu.img")
+/// Whether the device exists. It is created the first time Android starts.
+pub fn exists(root: &Path) -> bool {
+    folder(root).join("userdata-qemu.img").exists()
 }
 
-fn overlay_file(root: &Path) -> PathBuf {
-    folder(root).join("userdata-qemu.img.qcow2")
+/// Storage the existing device was created with, or `None` before its first
+/// start. Android encrypts its storage, so it can't be resized afterwards.
+/// [`crate::engine::set_storage`] controls how much of it Android may use.
+pub fn capacity_gb(root: &Path) -> Option<u32> {
+    if !exists(root) {
+        return None;
+    }
+    let config = fs::read_to_string(folder(root).join("config.ini")).ok()?;
+    parse_capacity(&config)
 }
 
-/// Size of the existing device's storage, or `None` before its first start.
-pub fn storage_gb(root: &Path) -> Option<u32> {
-    let size = fs::metadata(storage_file(root)).ok()?.len();
-    Some((size / GB) as u32)
+fn parse_capacity(config: &str) -> Option<u32> {
+    let value = config.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == CAPACITY_KEY).then(|| value.trim())
+    })?;
+    // The emulator may rewrite the value in bytes.
+    match value.strip_suffix(['G', 'g']) {
+        Some(gb) => gb.parse().ok(),
+        None => value.parse::<u64>().ok().map(|bytes| (bytes / GB) as u32),
+    }
 }
 
 /// Disk space that the device's saved data takes up.
 pub fn used_bytes(root: &Path) -> u64 {
-    fs::metadata(overlay_file(root)).map_or(0, |file| file.len())
+    fs::metadata(folder(root).join("userdata-qemu.img.qcow2")).map_or(0, |file| file.len())
 }
 
-/// Writes the settings and enlarges the storage if needed. Returns whether a
-/// saved Android state can't be used any more because something changed.
+/// Writes the settings. Returns whether something changed that makes a saved
+/// Android state unusable.
 pub fn prepare(settings: &Settings) -> Result<bool> {
-    let root = &settings.root;
-    let changed = write_config(settings)?;
-    if storage_gb(root).is_some_and(|now| now < settings.storage_gb) {
-        grow_storage(root, settings.storage_gb)?;
-        return Ok(true);
-    }
-    Ok(changed)
+    write_config(settings)
 }
 
 fn write_config(settings: &Settings) -> Result<bool> {
@@ -73,6 +79,7 @@ fn write_config(settings: &Settings) -> Result<bool> {
 
 fn device_config(settings: &Settings) -> Vec<(&'static str, String)> {
     let (width, height, density) = settings.screen.pixels();
+    let capacity = capacity_gb(&settings.root).unwrap_or(settings.capacity_gb);
     let image = format!("{}{}", sdk::image_folder().display(), std::path::MAIN_SEPARATOR);
     vec![
         ("avd.ini.encoding", "UTF-8".into()),
@@ -86,7 +93,9 @@ fn device_config(settings: &Settings) -> Vec<(&'static str, String)> {
         ("hw.cpu.arch", "x86_64".into()),
         ("hw.cpu.ncore", settings.cores.to_string()),
         ("hw.ramSize", settings.ram_mb.to_string()),
-        ("disk.dataPartition.size", format!("{}G", settings.storage_gb)),
+        (CAPACITY_KEY, format!("{capacity}G")),
+        // Takes up only as much of the drive as Android has filled.
+        ("userdata.useQcow2", "yes".into()),
         ("hw.lcd.width", width.to_string()),
         ("hw.lcd.height", height.to_string()),
         ("hw.lcd.density", density.to_string()),
@@ -135,67 +144,6 @@ fn merge_ini(old: &str, values: &[(&str, String)]) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Enlarges the storage and keeps its contents. Android must be off.
-///
-/// The emulator can enlarge storage itself, but it does so by deleting the
-/// overlay, which is where installed games live. So the overlay is merged into
-/// the base file first, and only then is the file system enlarged.
-fn grow_storage(root: &Path, gb: u32) -> Result<()> {
-    let base = storage_file(root);
-    let overlay = overlay_file(root);
-    if overlay.exists() {
-        // `-d` leaves the overlay intact, so an interruption here loses nothing.
-        let mut commit = tool(root, "qemu-img")?;
-        commit
-            .args(["commit", "-q", "-d", "-f", "qcow2"])
-            .arg(&overlay)
-            .current_dir(folder(root));
-        engine::run(&mut commit, HALF_HOUR).context("Couldn't prepare the storage")?;
-        // The saved state belongs to the old storage.
-        let snapshots = folder(root).join("snapshots");
-        if snapshots.exists() {
-            fs::remove_dir_all(snapshots)?;
-        }
-        fs::remove_file(&overlay)?;
-    }
-    ensure!(
-        is_ext4(&base)?,
-        "This device's storage can't be enlarged. Erase Android to change it"
-    );
-
-    // Exit codes 1 and 2 mean problems were found and fixed.
-    let mut check = tool(root, "e2fsck")?;
-    let status = engine::quiet(&mut check).args(["-f", "-y"]).arg(&base).output()?.status;
-    if !matches!(status.code(), Some(0..=2)) {
-        bail!("Android's storage has errors that couldn't be repaired ({status})");
-    }
-    let mut resize = tool(root, "resize2fs")?;
-    resize.arg("-f").arg(&base).arg(format!("{}M", gb as u64 * 1024));
-    engine::run(&mut resize, HALF_HOUR).context("Couldn't enlarge the storage")?;
-    Ok(())
-}
-
-const HALF_HOUR: Duration = Duration::from_secs(1800);
-
-/// A helper program that ships with the emulator.
-fn tool(root: &Path, name: &str) -> Result<Command> {
-    let folder = Part::Emulator.folder(root);
-    let name = sdk::program(name);
-    [folder.join(&name), folder.join("bin64").join(&name)]
-        .into_iter()
-        .find(|path| path.is_file())
-        .map(Command::new)
-        .with_context(|| format!("The emulator is missing {name}"))
-}
-
-fn is_ext4(file: &Path) -> Result<bool> {
-    let mut file = File::open(file)?;
-    let mut magic = [0; 2];
-    file.seek(SeekFrom::Start(1080))?;
-    file.read_exact(&mut magic)?;
-    Ok(magic == [0x53, 0xEF])
-}
-
 /// Deletes the device with everything installed in it. Android must be off.
 pub fn erase(root: &Path) -> Result<()> {
     let folder = folder(root);
@@ -234,8 +182,15 @@ mod tests {
         assert!(prepare(&settings).unwrap(), "RAM changed");
         let config = fs::read_to_string(folder(&root).join("config.ini")).unwrap();
         assert!(config.contains("hw.ramSize=6144\n"));
-        assert!(config.contains("disk.dataPartition.size=32G\n"));
-        assert_eq!(storage_gb(&root), None);
+        assert!(config.contains("disk.dataPartition.size=64G\n"));
+
+        // Once the device exists, its capacity stays what it was created with.
+        assert_eq!(capacity_gb(&root), None);
+        fs::write(folder(&root).join("userdata-qemu.img"), "").unwrap();
+        settings.capacity_gb = 100;
+        assert!(!prepare(&settings).unwrap(), "capacity is fixed");
+        assert_eq!(capacity_gb(&root), Some(64));
+        assert_eq!(parse_capacity("disk.dataPartition.size = 17179869184"), Some(16));
         erase(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }

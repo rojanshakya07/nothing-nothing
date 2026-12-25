@@ -5,7 +5,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary};
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -70,6 +72,17 @@ pub fn free_disk_bytes(path: &Path) -> u64 {
         )
     };
     free
+}
+
+/// Disk space a file really takes up, which is less than its size if it is sparse.
+pub fn allocated_bytes(file: &Path) -> u64 {
+    let mut high = 0u32;
+    // SAFETY: the path is NUL-terminated and `high` outlives the call.
+    let low = unsafe { GetCompressedFileSizeW(wide(file).as_ptr(), &mut high) };
+    if low == u32::MAX && !file.exists() {
+        return 0;
+    }
+    (u64::from(high) << 32) | u64::from(low)
 }
 
 /// The internal drive with the most free space, e.g. `D:\`.

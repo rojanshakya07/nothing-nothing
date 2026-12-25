@@ -1,4 +1,4 @@
-//! What the user chose, saved as JSON in `%APPDATA%\AndroidLauncher`.
+//! What the user chose, saved as JSON in `%APPDATA%\RojanLauncher`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,10 @@ pub struct Settings {
     /// Folder that holds the Android engine and the virtual device.
     pub root: PathBuf,
     pub ram_mb: u32,
+    /// Storage that Android may use. Can change at any time.
     pub storage_gb: u32,
+    /// The most that `storage_gb` can reach, fixed when the device is created.
+    pub capacity_gb: u32,
     pub cores: u32,
     pub screen: Screen,
     pub refresh_hz: u32,
@@ -55,6 +58,7 @@ impl Default for Settings {
             root: PathBuf::new(),
             ram_mb: 4096,
             storage_gb: 32,
+            capacity_gb: 64,
             cores: 4,
             screen: Screen::Hd,
             refresh_hz: 60,
@@ -65,10 +69,10 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `%APPDATA%\AndroidLauncher\settings.json`
+    /// `%APPDATA%\RojanLauncher\settings.json`
     pub fn default_file() -> PathBuf {
         let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-        base.join("AndroidLauncher").join("settings.json")
+        base.join("RojanLauncher").join("settings.json")
     }
 
     /// Reads saved settings. A missing or damaged file means starting fresh.

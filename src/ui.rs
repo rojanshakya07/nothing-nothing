@@ -1,9 +1,9 @@
 //! The launcher window.
 
-use android_launcher::host::{self, Memory, Virtualization};
-use android_launcher::sdk::{self, Catalog, Progress};
-use android_launcher::settings::{Screen, Settings};
-use android_launcher::{avd, engine};
+use rojan_launcher::host::{self, Memory, Virtualization};
+use rojan_launcher::sdk::{self, Catalog, Progress};
+use rojan_launcher::settings::{Screen, Settings};
+use rojan_launcher::{avd, engine};
 use anyhow::Result;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementId, ExternalPaths, FontWeight, MouseButton,
@@ -43,7 +43,7 @@ pub fn run() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(840.), px(600.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Android Launcher".into()),
+                title: Some("RojanLauncher".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -109,8 +109,8 @@ struct Launcher {
     virtualization: Virtualization,
     restart_needed: bool,
     free_disk: u64,
-    /// Storage of the existing device, which can only grow.
-    storage_now: Option<u32>,
+    /// The most storage the existing device can use.
+    capacity: Option<u32>,
 
     installed: bool,
     catalog: Option<Catalog>,
@@ -136,7 +136,7 @@ impl Launcher {
         let file = Settings::default_file();
         let mut settings = Settings::load(&file);
         if settings.root.as_os_str().is_empty() {
-            settings.root = host::roomiest_drive().join("AndroidLauncher");
+            settings.root = host::roomiest_drive().join("RojanLauncher");
         }
         let mut launcher = Self {
             file,
@@ -146,7 +146,7 @@ impl Launcher {
             virtualization: host::virtualization(),
             restart_needed: false,
             free_disk: 0,
-            storage_now: None,
+            capacity: None,
             installed: false,
             catalog: None,
             progress: None,
@@ -175,7 +175,7 @@ impl Launcher {
     fn refresh_host(&mut self) {
         self.memory = host::memory();
         self.free_disk = host::free_disk_bytes(&self.settings.root);
-        self.storage_now = avd::storage_gb(&self.settings.root);
+        self.capacity = avd::capacity_gb(&self.settings.root);
         self.installed = self.progress.is_none() && sdk::installed(&self.settings.root);
     }
 
@@ -190,13 +190,16 @@ impl Launcher {
                 }
             }
             Knob::Storage => {
-                let min = self.storage_now.unwrap_or(0).max(avd::MIN_STORAGE_GB);
                 let used = avd::used_bytes(&self.settings.root);
                 let room = ((self.free_disk + used) / GB) as u32;
-                let most = room.saturating_sub(SPARE_DISK_GB).min(512);
+                // Creating a device needs a fifth more free space than its size.
+                let created = (room * 5 / 6).min(avd::MAX_STORAGE_GB);
+                let most = room
+                    .saturating_sub(SPARE_DISK_GB)
+                    .min(self.capacity.unwrap_or(created));
                 Limits {
-                    min,
-                    max: most.max(min),
+                    min: avd::MIN_STORAGE_GB,
+                    max: most.max(avd::MIN_STORAGE_GB),
                     step: 4,
                 }
             }
@@ -242,13 +245,13 @@ impl Launcher {
     /// Whether settings changed since the running Android was started.
     fn changes_pending(&self) -> bool {
         self.active.as_ref().is_some_and(|active| {
-            Settings {
-                games: Vec::new(),
-                ..self.settings.clone()
-            } != Settings {
-                games: Vec::new(),
-                ..active.clone()
-            }
+            // Storage changes right away, and the games list isn't a setting.
+            *active
+                != Settings {
+                    games: active.games.clone(),
+                    storage_gb: active.storage_gb,
+                    ..self.settings.clone()
+                }
         })
     }
 
@@ -342,6 +345,7 @@ impl Launcher {
             Phase::Starting if probe.booted => {
                 self.phase = Phase::On;
                 self.notice = None;
+                self.apply_storage(cx);
                 if let Some(game) = self.play_next.take() {
                     self.play(Some(game), cx);
                 }
@@ -416,11 +420,11 @@ impl Launcher {
                 return;
             };
             this.update(cx, |this, cx| {
-                let existing = sdk::installed(&folder) || folder.ends_with("AndroidLauncher");
+                let existing = sdk::installed(&folder) || folder.ends_with("RojanLauncher");
                 this.settings.root = if existing {
                     folder
                 } else {
-                    folder.join("AndroidLauncher")
+                    folder.join("RojanLauncher")
                 };
                 this.refresh_host();
                 this.fit_settings();
@@ -469,6 +473,9 @@ impl Launcher {
         self.since = Instant::now();
         self.preparing = true;
         self.notice = None;
+        if self.capacity.is_none() {
+            self.settings.capacity_gb = self.limits(Knob::Storage).max;
+        }
         self.active = Some(self.settings.clone());
         let settings = self.settings.clone();
         self.background(
@@ -487,6 +494,20 @@ impl Launcher {
                 }
             },
         );
+    }
+
+    /// Gives Android the chosen amount of storage, if it is running.
+    fn apply_storage(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::On {
+            return;
+        }
+        let root = self.settings.root.clone();
+        let gb = self.settings.storage_gb;
+        self.background(cx, move || engine::set_storage(&root, gb), |this, result, _| {
+            if let Err(error) = result {
+                this.fail(error);
+            }
+        });
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -570,7 +591,7 @@ impl Launcher {
             "Erase Android?",
             Some(
                 "This deletes every game, save and account inside Android, and frees their disk \
-                 space. You can then choose a smaller storage size.",
+                 space.",
             ),
             &["Erase", "Cancel"],
             cx,
@@ -608,9 +629,11 @@ impl Launcher {
         cx.notify();
     }
 
-    fn release(&mut self) {
-        if self.dragging.take().is_some() {
-            self.save();
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(knob) = self.dragging.take() else { return };
+        self.save();
+        if knob == Knob::Storage {
+            self.apply_storage(cx);
         }
     }
 
@@ -633,7 +656,7 @@ impl Launcher {
                 div()
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Android Launcher"),
+                    .child("RojanLauncher"),
             )
             .child(
                 row()
@@ -812,10 +835,6 @@ impl Launcher {
     }
 
     fn power(&self, cx: &mut Context<Self>) -> Div {
-        let growing = self.preparing
-            && self
-                .storage_now
-                .is_some_and(|now| now < self.settings.storage_gb);
         let (heading, detail) = match self.phase {
             Phase::Off => (
                 "Ready to play".to_owned(),
@@ -825,10 +844,6 @@ impl Launcher {
                     self.settings.storage_gb,
                     self.settings.cores
                 ),
-            ),
-            Phase::Starting if growing => (
-                "Enlarging storage".to_owned(),
-                "Your games are kept. Don't turn off the PC.".to_owned(),
             ),
             Phase::Starting => (
                 match &self.play_next {
@@ -956,9 +971,9 @@ impl Launcher {
             ram_text(self.memory.free_mb),
             ram_text(self.memory.total_mb)
         );
-        let storage_hint = match self.storage_now {
-            Some(_) => "Can grow without losing games. To shrink it, erase Android first.",
-            None => "Room for games. You can add more later.",
+        let storage_hint = match self.phase {
+            Phase::On => "Changes right away. Your games are kept.",
+            _ => "Grow or shrink it any time. Your games are kept.",
         };
         let threads_hint = format!("This PC has {}. Leave a few for Windows.", self.threads);
         let screens = Screen::ALL.map(|screen| (screen.label().to_owned(), screen));
@@ -1011,7 +1026,7 @@ impl Launcher {
                 cx,
                 |settings, on| settings.quick_start = on,
             ))
-            .when(self.phase == Phase::Off && self.storage_now.is_some(), |panel| {
+            .when(self.phase == Phase::Off && self.capacity.is_some(), |panel| {
                 panel.child(
                     row().child(
                         button("erase", "Erase Android…", false)
@@ -1099,12 +1114,12 @@ impl Render for Launcher {
                 if event.dragging() {
                     this.slide(knob, event.position.x, cx);
                 } else {
-                    this.release();
+                    this.release(cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.release()),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.release(cx)),
             )
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
                 this.install_apks(dropped.paths().to_vec(), cx);

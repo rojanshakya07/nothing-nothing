@@ -1,20 +1,14 @@
 name: Build and release
 
-# Every push is built and tested. Pushing a version tag such as v0.1.0 also
-# publishes a release, once everything else has passed.
+# Every push to main is built and tested, and published as a new release if
+# everything passes. Pull requests are built and tested only.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,15 +19,24 @@ defaults:
 
 jobs:
   check:
-    name: Lint and unit tests
+    name: ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Unit tests
+            command: cargo test --locked
+          - name: Lint
+            command: cargo clippy --locked --all-targets -- -D warnings
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: .github/scripts/run.sh "Tests" cargo test --locked
-      - run: .github/scripts/run.sh "Clippy" cargo clippy --locked --all-targets -- -D warnings
+        with:
+          key: ${{ matrix.name }}
+      - run: .github/scripts/run.sh "${{ matrix.name }}" ${{ matrix.command }}
 
   build:
     name: Build the Windows app
@@ -46,54 +49,62 @@ jobs:
       - run: .github/scripts/run.sh "Release build" cargo build --release --locked
       - name: Open the app
         run: .github/scripts/run.sh "Open the app" powershell -File .github/scripts/open-app.ps1
-      - run: mkdir dist && cp target/release/android-launcher.exe dist/AndroidLauncher.exe
+      - run: mkdir dist && cp target/release/rojan-launcher.exe dist/RojanLauncher.exe
       - uses: actions/upload-artifact@v7
         with:
-          name: AndroidLauncher
-          path: dist/AndroidLauncher.exe
+          name: RojanLauncher
+          path: dist/RojanLauncher.exe
           if-no-files-found: error
 
   android:
-    name: Boot Android, change RAM and storage
-    # The Linux machines have the hardware acceleration that Android needs.
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Only the Linux machines have the acceleration needed to boot Android.
+          - name: Boot Android, change RAM and storage
+            os: ubuntu-latest
+            test: ram_and_storage_changes_apply_and_keep_data
+          - name: Create a device on Windows
+            os: windows-latest
+            test: a_new_device_takes_little_disk_space
     steps:
       - uses: actions/checkout@v7
       - name: Allow hardware acceleration
+        if: runner.os == 'Linux'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install, boot, enlarge and boot again
+      - name: Test with the real engine
         env:
           LAUNCHER_TEST_ROOT: ${{ runner.temp }}/launcher
-        run: .github/scripts/run.sh "Android" cargo test --locked --test android -- --ignored --nocapture
+        run: .github/scripts/run.sh "${{ matrix.name }}" cargo test --locked --test android ${{ matrix.test }} -- --ignored --nocapture
 
   release:
     name: Publish the release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push'
     needs: [check, build, android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: AndroidLauncher
-      - name: Check that the tag matches the app's version
+          name: RojanLauncher
+      - run: sha256sum RojanLauncher.exe > RojanLauncher.exe.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::The tag is $TAG, but Cargo.toml says $version"
-            exit 1
-          fi
-      - run: sha256sum AndroidLauncher.exe > AndroidLauncher.exe.sha256
-      - run: gh release create "$TAG" AndroidLauncher.exe AndroidLauncher.exe.sha256 --title "Android Launcher $TAG" --generate-notes --verify-tag
+          # Major and minor come from Cargo.toml, and the run number makes each push unique.
+          series=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*"/\1/p' Cargo.toml | head -1)
+          tag="v$series.$GITHUB_RUN_NUMBER"
+          gh release create "$tag" RojanLauncher.exe RojanLauncher.exe.sha256 --title "RojanLauncher $tag" --target "$GITHUB_SHA" --generate-notes
