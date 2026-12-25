@@ -16,6 +16,9 @@ pub const MIN_STORAGE_GB: u32 = 8;
 pub const MAX_STORAGE_GB: u32 = 128;
 
 const GB: u64 = 1 << 30;
+/// Change this whenever Android has to start fresh once after an update, for
+/// example because it is started with different options.
+const LAUNCH_OPTIONS: &str = "gles3";
 const CAPACITY_KEY: &str = "disk.dataPartition.size";
 
 pub fn home(root: &Path) -> PathBuf {
@@ -96,6 +99,8 @@ fn device_config(settings: &Settings) -> Vec<(&'static str, String)> {
         (CAPACITY_KEY, format!("{capacity}G")),
         // Takes up only as much of the drive as Android has filled.
         ("userdata.useQcow2", "yes".into()),
+        // Not read by the emulator. A change makes `prepare` drop the saved state.
+        ("launcher.options", LAUNCH_OPTIONS.into()),
         ("hw.lcd.width", width.to_string()),
         ("hw.lcd.height", height.to_string()),
         ("hw.lcd.density", density.to_string()),

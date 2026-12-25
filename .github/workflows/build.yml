@@ -64,13 +64,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Only the Linux machines have the acceleration needed to boot Android.
           - name: Boot Android, change RAM and storage
             os: ubuntu-latest
             test: ram_and_storage_changes_apply_and_keep_data
-          - name: Create a device on Windows
+          - name: Boot Android on Windows
             os: windows-latest
-            test: a_new_device_takes_little_disk_space
+            test: android_runs_on_windows
     steps:
       - uses: actions/checkout@v7
       - name: Allow hardware acceleration

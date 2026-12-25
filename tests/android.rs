@@ -67,6 +67,16 @@ fn report_disk_use(root: &Path) {
     }
 }
 
+/// The OpenGL ES version that the Play Store sees, such as 0x30001 for 3.1.
+fn opengl_version(root: &Path) -> u32 {
+    let features = shell(root, "pm list features");
+    let version = features
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("feature:reqGlEsVersion=0x"))
+        .unwrap();
+    u32::from_str_radix(version, 16).unwrap()
+}
+
 fn memory_mb(root: &Path) -> u32 {
     let info = shell(root, "cat /proc/meminfo");
     let total = info.lines().find(|line| line.starts_with("MemTotal")).unwrap();
@@ -102,6 +112,7 @@ fn ram_and_storage_changes_apply_and_keep_data() {
         let memory = memory_mb(root);
         println!("memory {memory} MB, free storage {} MB", free_mb(root));
         assert!((2200..=2560).contains(&memory), "RAM setting ignored: {memory}");
+        assert!(opengl_version(root) >= 0x30000, "{:#x}", opengl_version(root));
 
         engine::set_storage(root, 8).unwrap();
         let small = free_mb(root);
@@ -146,12 +157,12 @@ fn ram_and_storage_changes_apply_and_keep_data() {
     engine::stop_adb_server(&root);
 }
 
-/// For machines that may not be able to boot Android: the emulator runs just
-/// long enough to create a large device, which must not fill the drive up front.
+/// Creates a large device, which must not fill the drive up front, and boots
+/// it if this machine can.
 #[cfg(windows)]
 #[test]
-#[ignore = "downloads about 2 GB"]
-fn a_new_device_takes_little_disk_space() {
+#[ignore = "downloads about 2 GB and boots Android"]
+fn android_runs_on_windows() {
     use rojan_launcher::host::{Virtualization, allocated_bytes, virtualization};
 
     let root = install();
@@ -179,7 +190,18 @@ fn a_new_device_takes_little_disk_space() {
         overlay.exists() && engine::running()
     });
     let created = started.elapsed();
-    std::thread::sleep(Duration::from_secs(5));
+    if virtualization == Virtualization::Ready {
+        wait_for("boot", 12, || engine::booted(&root));
+        let opengl = opengl_version(&root);
+        println!(
+            "::notice title=Android on Windows::booted in {:.0?}, OpenGL ES {opengl:#x}",
+            started.elapsed()
+        );
+        assert!(opengl >= 0x30000, "modern games would be hidden: {opengl:#x}");
+    } else {
+        println!("::warning title=Android on Windows::Not booted, no virtualization here");
+        std::thread::sleep(Duration::from_secs(5));
+    }
     report_disk_use(&root);
     println!("stop: {:?}", engine::stop(&root));
     wait_for("shutdown", 3, || child.try_wait().unwrap().is_some() && !engine::running());

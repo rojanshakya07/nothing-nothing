@@ -125,7 +125,10 @@ pub fn start(settings: &Settings, extra: &[&str]) -> Result<Child> {
     let mut command = Command::new(Part::Emulator.folder(root).join(program("emulator")));
     with_env(&mut command, root)
         .args(["-avd", avd::NAME, "-port", &CONSOLE_PORT.to_string()])
-        .args(["-no-boot-anim", "-no-metrics", "-netfast"]);
+        .args(["-no-boot-anim", "-no-metrics", "-netfast"])
+        // On Windows the engine otherwise claims to support only OpenGL ES 2,
+        // and the Play Store then hides every game that needs version 3.
+        .args(["-feature", "GLESDynamicVersion"]);
     if !settings.quick_start {
         command.arg("-no-snapshot");
     } else if changed {
@@ -219,16 +222,26 @@ fn reason_in(log: &str) -> Option<String> {
     Some(message.trim().to_owned())
 }
 
-/// Installed apps that didn't come with Android, sorted by name.
+/// Installed apps that can be opened and didn't come with Android, by name.
 pub fn games(root: &Path) -> Result<Vec<String>> {
-    let list = adb(root, &["shell", "pm", "list", "packages", "-3"])?;
+    let list = adb(
+        root,
+        &[
+            "shell",
+            "pm list packages -3; cmd package query-activities --brief --components \
+             -a android.intent.action.MAIN -c android.intent.category.LAUNCHER",
+        ],
+    )?;
     Ok(parse_packages(&list))
 }
 
+/// Takes `package:<id>` lines for installed apps and `<id>/<activity>` lines
+/// for everything that can be opened, and keeps the ids that are in both.
 fn parse_packages(list: &str) -> Vec<String> {
-    let mut packages: Vec<String> = list
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("package:"))
+    let lines = || list.lines().map(str::trim);
+    let mut packages: Vec<String> = lines()
+        .filter_map(|line| line.strip_prefix("package:"))
+        .filter(|id| lines().any(|line| line.split_once('/').is_some_and(|(app, _)| app == *id)))
         .map(str::to_owned)
         .collect();
     packages.sort_by_key(|package| game_name(package));
@@ -294,7 +307,8 @@ mod tests {
         assert_eq!(game_name("com.studio.space_race.android"), "Space race");
         assert_eq!(game_name("com.game"), "Com");
         assert_eq!(game_name("app"), "App");
-        let list = "package:com.b.zebra\r\npackage:com.a.apple\r\n\r\n";
+        let list = "package:com.b.zebra\r\npackage:com.google.ar.core\r\npackage:com.a.apple\r\n\
+                    com.android.settings/.Settings\r\ncom.a.apple/.Main\r\ncom.b.zebra/com.unity.Player\r\n";
         assert_eq!(parse_packages(list), ["com.a.apple", "com.b.zebra"]);
     }
 
