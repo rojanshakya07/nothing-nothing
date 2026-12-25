@@ -144,8 +144,11 @@ pub fn running() -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
 }
 
+/// Whether Android is ready to play. It reports that it has booted slightly
+/// before shared storage appears, and games look for their files there.
 pub fn booted(root: &Path) -> bool {
-    adb(root, &["shell", "getprop", "sys.boot_completed"]).is_ok_and(|out| out.trim() == "1")
+    let ready = "[ \"$(getprop sys.boot_completed)\" = 1 ] && [ -d /sdcard/Android ] && echo ready";
+    adb(root, &["shell", ready]).is_ok_and(|out| out.trim() == "ready")
 }
 
 /// A file inside Android that holds back the storage it isn't allowed to use.
@@ -191,7 +194,7 @@ pub fn set_storage(root: &Path, gb: u32) -> Result<()> {
 fn parse_storage(state: &str) -> Option<(u64, u64)> {
     let mut lines = state.lines().filter(|line| !line.trim().is_empty());
     let reserved: u64 = lines.next()?.trim().parse().ok()?;
-    let free: u64 = lines.last()?.split_whitespace().nth(3)?.parse().ok()?;
+    let free: u64 = lines.next_back()?.split_whitespace().nth(3)?.parse().ok()?;
     Some((reserved >> 20, free >> 10))
 }
 
