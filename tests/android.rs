@@ -146,11 +146,14 @@ fn ram_and_storage_changes_apply_and_keep_data() {
     engine::stop_adb_server(&root);
 }
 
-/// For machines that can't boot Android: the emulator runs just long enough to
-/// create a large device, which must not fill the drive up front.
+/// For machines that may not be able to boot Android: the emulator runs just
+/// long enough to create a large device, which must not fill the drive up front.
+#[cfg(windows)]
 #[test]
 #[ignore = "downloads about 2 GB"]
 fn a_new_device_takes_little_disk_space() {
+    use rojan_launcher::host::{Virtualization, allocated_bytes, virtualization};
+
     let root = install();
     let settings = Settings {
         root: root.clone(),
@@ -159,7 +162,13 @@ fn a_new_device_takes_little_disk_space() {
         cores: 2,
         ..Default::default()
     };
-    let args = [HEADLESS, &["-accel", "off"]].concat();
+    let mut args = HEADLESS.to_vec();
+    let virtualization = virtualization();
+    if virtualization != Virtualization::Ready {
+        // The emulator only accepts this with ANDROID_I_WANT_MY_TCG=yes.
+        args.extend(["-accel", "off"]);
+    }
+    let started = Instant::now();
     let mut child = engine::start(&settings, &args).unwrap();
     let overlay = avd::folder(&root).join("userdata-qemu.img.qcow2");
     wait_for("device created", 10, || {
@@ -169,16 +178,18 @@ fn a_new_device_takes_little_disk_space() {
         }
         overlay.exists() && engine::running()
     });
+    let created = started.elapsed();
     std::thread::sleep(Duration::from_secs(5));
     report_disk_use(&root);
     println!("stop: {:?}", engine::stop(&root));
     wait_for("shutdown", 3, || child.try_wait().unwrap().is_some() && !engine::running());
+
     assert_eq!(avd::capacity_gb(&root), Some(32));
-    #[cfg(windows)]
-    {
-        let base = avd::folder(&root).join("userdata-qemu.img");
-        let real = rojan_launcher::host::allocated_bytes(&base) >> 20;
-        assert!(real < 3000, "a new device takes {real} MB");
-    }
+    let real = allocated_bytes(&avd::folder(&root).join("userdata-qemu.img")) >> 20;
+    println!(
+        "::notice title=New 32 GB device on Windows::{real} MB on disk, created in {created:.0?}, \
+         virtualization {virtualization:?}"
+    );
+    assert!(real < 3000, "a new device takes {real} MB");
     engine::stop_adb_server(&root);
 }

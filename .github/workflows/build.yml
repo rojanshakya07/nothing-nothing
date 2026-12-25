@@ -84,6 +84,8 @@ jobs:
       - name: Test with the real engine
         env:
           LAUNCHER_TEST_ROOT: ${{ runner.temp }}/launcher
+          # Lets the engine start on machines without hardware acceleration.
+          ANDROID_I_WANT_MY_TCG: "yes"
         run: .github/scripts/run.sh "${{ matrix.name }}" cargo test --locked --test android ${{ matrix.test }} -- --ignored --nocapture
 
   release:
